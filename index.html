@@ -357,6 +357,12 @@
             font-size: 0.9rem;
         }
 
+        .token-banner.is-error {
+            background: #fef2f2;
+            border-color: #dc2626;
+            color: #991b1b;
+        }
+
         .queue-item, .seen-item, .biodata-item {
             padding: 12px;
             border-radius: 10px;
@@ -444,7 +450,6 @@
             margin: 4px 6px 4px 0;
         }
 
-        /* Documents Modal */
         .modal-backdrop {
             position: fixed;
             inset: 0;
@@ -688,7 +693,6 @@
                 </form>
             </div>
 
-            <!-- Edit Existing Visit Modal/Box -->
             <div class="edit-box hidden" id="editVisitBoxCard">
                 <h3 style="color:#b45309; margin-bottom:10px;" id="editVisitBoxTitle">Visit Entry Edit Karein</h3>
                 <form id="editVisitEntryForm" action="javascript:void(0);">
@@ -839,7 +843,7 @@
                                 <label>Next Date Kab Ki Hai (New Appointment Date) *</label>
                                 <input type="date" id="docUpdNextDate" required>
                             </div>
-                            <button type="submit" class="btn btn-success" style="width:100%; padding:11px;">Save Nayi Visit (Alag Box Mein)</button>
+                            <button type="submit" class="btn btn-success" id="docSaveVisitBtn" style="width:100%; padding:11px;">Save Nayi Visit (Alag Box Mein)</button>
                         </form>
                     </div>
                 </div>
@@ -947,7 +951,6 @@
         </div>
     </div>
 
-    <!-- All Documents Modal For Patient -->
     <div class="modal-backdrop hidden" id="patientDocsModal" onclick="if(event.target === this) closePatientDocsModal()">
         <div class="modal-card">
             <div class="modal-header">
@@ -958,7 +961,6 @@
         </div>
     </div>
 
-    <!-- Image Lightbox Modal -->
     <div class="modal-backdrop hidden" id="imageLightboxModal" onclick="if(event.target === this) closeImageLightbox()">
         <div class="modal-card" style="max-width:720px;">
             <div class="modal-header">
@@ -986,6 +988,8 @@
         const WHATSAPP_GROUP_INVITE_LINK = "";
         const PATIENTS_PAGE_SIZE = 15;
         const VISITS_COLLECTION = "Visits";
+        const TOKEN_TTL_MS = 50 * 60 * 1000;
+        const MAX_DOC_BYTES = 900 * 1024;
 
         const SESSION_STORAGE_KEY = "fhcc_clinic_session_v1";
         const FIRESTORE_BASE_URL = `https://firestore.googleapis.com/v1/projects/${FIREBASE_CONFIG.projectId}/databases/(default)/documents`;
@@ -996,6 +1000,8 @@
         const loginBtn = document.getElementById("loginBtn");
 
         let authToken = null;
+        let refreshTokenValue = null;
+        let tokenObtainedAt = 0;
         let currentUid = null;
         let currentEmail = null;
         let currentRole = "reception";
@@ -1005,7 +1011,7 @@
         let visitsCache = [];
         let activeDoctorPatientId = null;
         let editingPatientId = null;
-        let editingVisitContext = null; // { patientId, visitId, isFallback, existingFiles: [] }
+        let editingVisitContext = null;
         let visiblePatientsLimit = PATIENTS_PAGE_SIZE;
         let isBiodataListOpen = false;
         let nextTokenCounter = 1;
@@ -1111,7 +1117,6 @@
             return list;
         }
 
-        /* Unlimited File Attachment Slots (+ icon) */
         function resetFileAttachmentSlots(containerId, initialCount = 1) {
             const container = document.getElementById(containerId);
             if (!container) return;
@@ -1139,7 +1144,7 @@
         resetFileAttachmentSlots("docUpdAttachSlots", 1);
         resetFileAttachmentSlots("editVisitAttachSlots", 1);
 
-        function compressImageFileToDataUrl(file, maxWidth = 1100, quality = 0.72) {
+        function compressImageFileToDataUrl(file, maxWidth = 1000, quality = 0.68) {
             return new Promise((resolve) => {
                 const reader = new FileReader();
                 reader.onload = (ev) => {
@@ -1157,8 +1162,8 @@
                         const ctx = canvas.getContext("2d");
                         ctx.drawImage(img, 0, 0, w, h);
                         let dataUrl = canvas.toDataURL("image/jpeg", quality);
-                        if (dataUrl.length > 350000) {
-                            dataUrl = canvas.toDataURL("image/jpeg", 0.5);
+                        if (dataUrl.length > 260000) {
+                            dataUrl = canvas.toDataURL("image/jpeg", 0.45);
                         }
                         resolve(dataUrl);
                     };
@@ -1414,6 +1419,8 @@
 
         function clearClinicSession() {
             authToken = null;
+            refreshTokenValue = null;
+            tokenObtainedAt = 0;
             currentUid = null;
             currentEmail = null;
             currentRole = "reception";
@@ -1425,8 +1432,10 @@
             }
         }
 
-        async function refreshIdTokenIfNeeded(session) {
-            if (!session.refreshToken) return session.idToken;
+        async function refreshIdTokenNow() {
+            if (!refreshTokenValue) {
+                throw new Error("Login session expire ho gaya hai. Dobara login karein.");
+            }
             const res = await fetch(
                 `https://securetoken.googleapis.com/v1/token?key=${FIREBASE_CONFIG.apiKey}`,
                 {
@@ -1434,20 +1443,54 @@
                     headers: { "Content-Type": "application/json" },
                     body: JSON.stringify({
                         grant_type: "refresh_token",
-                        refresh_token: session.refreshToken
+                        refresh_token: refreshTokenValue
                     })
                 }
             );
-            if (!res.ok) throw new Error("Token refresh failed");
+            if (!res.ok) {
+                throw new Error("Login session expire ho gaya hai. Logout karke dobara login karein.");
+            }
             const data = await res.json();
-            const updatedSession = {
-                ...session,
-                idToken: data.id_token,
-                refreshToken: data.refresh_token || session.refreshToken,
-                uid: data.user_id || session.uid
-            };
-            saveClinicSession(updatedSession);
-            return updatedSession.idToken;
+            authToken = data.id_token;
+            refreshTokenValue = data.refresh_token || refreshTokenValue;
+            currentUid = data.user_id || currentUid;
+            tokenObtainedAt = Date.now();
+            saveClinicSession({
+                idToken: authToken,
+                refreshToken: refreshTokenValue,
+                tokenObtainedAt,
+                uid: currentUid,
+                email: currentEmail,
+                role: currentRole
+            });
+            return authToken;
+        }
+
+        async function ensureFreshAuthToken(forceRefresh = false) {
+            if (!authToken && !refreshTokenValue) {
+                throw new Error("Login active nahi hai. Dobara login karein.");
+            }
+            const expired = !tokenObtainedAt || (Date.now() - tokenObtainedAt > TOKEN_TTL_MS);
+            if (forceRefresh || !authToken || expired) {
+                if (refreshTokenValue) {
+                    return await refreshIdTokenNow();
+                }
+            }
+            return authToken;
+        }
+
+        async function authedFetch(url, options = {}) {
+            await ensureFreshAuthToken(false);
+            const buildHeaders = () => ({
+                ...(options.headers || {}),
+                Authorization: `Bearer ${authToken}`
+            });
+            let res = await fetch(url, { ...options, headers: buildHeaders() });
+            if (res.status === 401 && refreshTokenValue) {
+                await ensureFreshAuthToken(true);
+                res = await fetch(url, { ...options, headers: buildHeaders() });
+            }
+            return res;
         }
 
         function toFirestoreFields(obj) {
@@ -1475,65 +1518,68 @@
         }
 
         async function upsertDoc(collectionName, docId, dataObj) {
-            if (!authToken) return;
+            const bodyStr = JSON.stringify({ fields: toFirestoreFields(dataObj) });
+            const approxBytes = new TextEncoder().encode(bodyStr).length;
+            if (approxBytes > MAX_DOC_BYTES) {
+                throw new Error("Photos ka size zyada ho gaya (limit ~900 KB). Kam photos lagayein.");
+            }
             const url = `${FIRESTORE_BASE_URL}/${collectionName}/${docId}`;
-            const res = await fetch(url, {
+            const res = await authedFetch(url, {
                 method: "PATCH",
-                headers: {
-                    "Content-Type": "application/json",
-                    Authorization: `Bearer ${authToken}`
-                },
-                body: JSON.stringify({ fields: toFirestoreFields(dataObj) })
+                headers: { "Content-Type": "application/json" },
+                body: bodyStr
             });
             if (!res.ok) {
-                console.error(`Firestore write failed for ${collectionName}/${docId}:`, res.status);
+                let errMsg = `HTTP ${res.status}`;
+                try {
+                    const errJson = await res.json();
+                    if (errJson?.error?.message) errMsg = `${res.status}: ${errJson.error.message}`;
+                } catch (_) {}
+                throw new Error(`Server par save nahi ho paya (${errMsg})`);
             }
         }
 
         async function deleteDoc(collectionName, docId) {
-            if (!authToken || !docId) return;
+            if (!docId) return;
             const url = `${FIRESTORE_BASE_URL}/${collectionName}/${docId}`;
-            const res = await fetch(url, {
-                method: "DELETE",
-                headers: {
-                    Authorization: `Bearer ${authToken}`
-                }
-            });
+            const res = await authedFetch(url, { method: "DELETE" });
             if (!res.ok && res.status !== 404) {
-                console.error(`Firestore delete failed for ${collectionName}/${docId}:`, res.status);
+                throw new Error(`Server se delete nahi ho paya (HTTP ${res.status})`);
             }
         }
 
         async function listDocs(collectionName) {
-            if (!authToken) return [];
             const url = `${FIRESTORE_BASE_URL}/${collectionName}?pageSize=500`;
-            const res = await fetch(url, {
-                headers: { Authorization: `Bearer ${authToken}` }
-            });
-            if (!res.ok) return [];
+            const res = await authedFetch(url);
+            if (!res.ok) {
+                throw new Error(`${collectionName} load nahi ho paya (HTTP ${res.status})`);
+            }
             const data = await res.json();
             return (data.documents || []).map(fromFirestoreDoc);
         }
 
         async function loadAllClinicData() {
-            if (!authToken) return;
-            const [pats, appts, visitsDocs] = await Promise.all([
-                listDocs("patients"),
-                listDocs("appointments"),
-                listDocs(VISITS_COLLECTION)
-            ]);
-            patientsCache = pats
-                .filter(hasValidPatientIdentity)
-                .sort((a, b) => (b.createdAt || "").localeCompare(a.createdAt || ""));
-            appointmentsCache = appts.sort((a, b) => (a.token || 0) - (b.token || 0));
-            visitsCache = visitsDocs.sort((a, b) => {
-                const idxDiff = (Number(b.visitIndex) || 0) - (Number(a.visitIndex) || 0);
-                if (idxDiff !== 0) return idxDiff;
-                return String(b.visitDate || b.createdAt || "").localeCompare(String(a.visitDate || a.createdAt || ""));
-            });
-            const maxToken = appointmentsCache.reduce((m, item) => Math.max(m, Number(item.token) || 0), 0);
-            nextTokenCounter = maxToken + 1;
-            renderAllViews();
+            try {
+                const [pats, appts, visitsDocs] = await Promise.all([
+                    listDocs("patients"),
+                    listDocs("appointments"),
+                    listDocs(VISITS_COLLECTION)
+                ]);
+                patientsCache = pats
+                    .filter(hasValidPatientIdentity)
+                    .sort((a, b) => (b.createdAt || "").localeCompare(a.createdAt || ""));
+                appointmentsCache = appts.sort((a, b) => (a.token || 0) - (b.token || 0));
+                visitsCache = visitsDocs.sort((a, b) => {
+                    const idxDiff = (Number(b.visitIndex) || 0) - (Number(a.visitIndex) || 0);
+                    if (idxDiff !== 0) return idxDiff;
+                    return String(b.visitDate || b.createdAt || "").localeCompare(String(a.visitDate || a.createdAt || ""));
+                });
+                const maxToken = appointmentsCache.reduce((m, item) => Math.max(m, Number(item.token) || 0), 0);
+                nextTokenCounter = maxToken + 1;
+                renderAllViews();
+            } catch (err) {
+                showDocBannerHtml(escapeHtml(err.message || "Data load karne mein dikkat aayi."), true);
+            }
         }
 
         async function restoreClinicSession() {
@@ -1551,23 +1597,20 @@
                 currentEmail = saved.email;
                 currentUid = saved.uid || null;
                 authToken = saved.idToken || null;
+                refreshTokenValue = saved.refreshToken || null;
+                tokenObtainedAt = Number(saved.tokenObtainedAt) || 0;
+                currentRole = resolveRoleFromEmail(currentEmail);
 
-                if (saved.idToken && saved.refreshToken) {
+                if (refreshTokenValue) {
                     try {
-                        authToken = await refreshIdTokenIfNeeded(saved);
-                    } catch (_) {
-                        // Offline fallback
+                        await ensureFreshAuthToken(true);
+                    } catch (err) {
+                        clearClinicSession();
+                        showLoginView();
+                        errEl.textContent = err.message || "Dobara login karein.";
+                        return;
                     }
                 }
-
-                currentRole = resolveRoleFromEmail(currentEmail);
-                saveClinicSession({
-                    idToken: authToken || saved.idToken,
-                    refreshToken: saved.refreshToken,
-                    uid: currentUid,
-                    email: currentEmail,
-                    role: currentRole
-                });
 
                 showDashboardView(currentRole, currentEmail);
                 await loadAllClinicData();
@@ -1601,14 +1644,17 @@
                 }
 
                 authToken = data.idToken;
+                refreshTokenValue = data.refreshToken;
+                tokenObtainedAt = Date.now();
                 currentUid = data.localId;
                 currentEmail = data.email || typedEmail;
                 currentRole = resolveRoleFromEmail(currentEmail);
 
                 saveClinicSession({
-                    idToken: data.idToken,
-                    refreshToken: data.refreshToken,
-                    uid: data.localId,
+                    idToken: authToken,
+                    refreshToken: refreshTokenValue,
+                    tokenObtainedAt,
+                    uid: currentUid,
                     email: currentEmail,
                     role: currentRole
                 });
@@ -1699,45 +1745,50 @@
             const ok = confirm(`Kya aap ${vDate || "is"} visit entry ko delete karna chahte hain?`);
             if (!ok) return;
 
-            if (!String(visitId).startsWith("fallback_")) {
-                visitsCache = visitsCache.filter(v => v.id !== visitId);
-                await deleteDoc(VISITS_COLLECTION, visitId);
-            }
-
-            if (activeDoctorPatientId) {
-                const pat = patientsCache.find(p => p.id === activeDoctorPatientId);
-                if (pat) {
-                    const remainingVisits = getVisitsForPatient(pat);
-                    const latest = remainingVisits[0];
-                    if (latest) {
-                        pat.lastVisitDate = latest.visitDate || "";
-                        pat.lastTreatment = latest.treatment || "";
-                        pat.itemsGiven = latest.itemsGiven || latest.givenItems || "";
-                        pat.givenItems = pat.itemsGiven;
-                        pat.billAmount = latest.billAmount ?? latest.bill ?? 0;
-                        pat.lastBill = pat.billAmount;
-                        pat.nextDate = latest.nextDate || "";
-                    } else if (String(visitId).startsWith("fallback_")) {
-                        pat.lastVisitDate = "";
-                        pat.lastTreatment = "";
-                        pat.itemsGiven = "";
-                        pat.givenItems = "";
-                        pat.billAmount = 0;
-                        pat.lastBill = 0;
-                        pat.nextDate = "";
-                        pat.fileName = "";
-                        pat.fileDataUrl = "";
-                        pat.attachmentsJson = "[]";
-                    }
-                    await upsertDoc("patients", pat.id, pat);
+            try {
+                if (!String(visitId).startsWith("fallback_")) {
+                    await deleteDoc(VISITS_COLLECTION, visitId);
+                    visitsCache = visitsCache.filter(v => v.id !== visitId);
                 }
-            }
 
-            renderAllViews();
-            showDocBannerHtml("Galat visit entry delete ho gayi.");
+                if (activeDoctorPatientId) {
+                    const pat = patientsCache.find(p => p.id === activeDoctorPatientId);
+                    if (pat) {
+                        const updatedPat = { ...pat };
+                        const remainingVisits = getVisitsForPatient(updatedPat);
+                        const latest = remainingVisits[0];
+                        if (latest) {
+                            updatedPat.lastVisitDate = latest.visitDate || "";
+                            updatedPat.lastTreatment = latest.treatment || "";
+                            updatedPat.itemsGiven = latest.itemsGiven || latest.givenItems || "";
+                            updatedPat.givenItems = updatedPat.itemsGiven;
+                            updatedPat.billAmount = latest.billAmount ?? latest.bill ?? 0;
+                            updatedPat.lastBill = updatedPat.billAmount;
+                            updatedPat.nextDate = latest.nextDate || "";
+                        } else if (String(visitId).startsWith("fallback_")) {
+                            updatedPat.lastVisitDate = "";
+                            updatedPat.lastTreatment = "";
+                            updatedPat.itemsGiven = "";
+                            updatedPat.givenItems = "";
+                            updatedPat.billAmount = 0;
+                            updatedPat.lastBill = 0;
+                            updatedPat.nextDate = "";
+                            updatedPat.fileName = "";
+                            updatedPat.fileDataUrl = "";
+                            updatedPat.attachmentsJson = "[]";
+                        }
+                        await upsertDoc("patients", updatedPat.id, updatedPat);
+                        Object.assign(pat, updatedPat);
+                    }
+                }
+
+                renderAllViews();
+                showDocBannerHtml("Galat visit entry delete ho gayi.");
+            } catch (err) {
+                showDocBannerHtml(escapeHtml(err.message || "Visit delete nahi ho payi."), true);
+            }
         };
 
-        /* Edit Any Visit Entry */
         window.openEditVisitEntry = function(patientId, visitId) {
             const pat = patientsCache.find(p => p.id === patientId);
             if (!pat) return;
@@ -1755,7 +1806,7 @@
             };
 
             document.getElementById("editVisitBoxTitle").textContent =
-                `Visit Entry Edit Karein — ${escapeHtml(pat.name || pat.patientName || "Patient")}`;
+                `Visit Entry Edit Karein — ${pat.name || pat.patientName || "Patient"}`;
             document.getElementById("editVisitDate").value = visitObj.visitDate && visitObj.visitDate !== "-" ? visitObj.visitDate : todayISO();
             document.getElementById("editVisitTreatment").value = visitObj.treatment || visitObj.problem || "";
             document.getElementById("editVisitGiven").value = visitObj.itemsGiven || visitObj.givenItems || "";
@@ -1807,72 +1858,86 @@
             const pat = patientsCache.find(p => p.id === editingVisitContext.patientId);
             if (!pat) return;
 
-            const visitDate = document.getElementById("editVisitDate").value;
-            const treatment = document.getElementById("editVisitTreatment").value.trim();
-            const givenItems = document.getElementById("editVisitGiven").value.trim();
-            const bill = Number(document.getElementById("editVisitBill").value || 0);
-            const nextDate = document.getElementById("editVisitNextDate").value;
-            const newlyAddedFiles = await collectUploadedFilesFromContainer("editVisitAttachSlots");
-            const finalFiles = [...(editingVisitContext.existingFiles || []), ...newlyAddedFiles];
-            const firstFile = finalFiles[0] || { fileName: "", fileDataUrl: "" };
+            const submitBtn = e.target.querySelector('button[type="submit"]');
+            if (submitBtn) submitBtn.disabled = true;
 
-            let targetVisitId = editingVisitContext.visitId;
-            if (editingVisitContext.isFallback || String(targetVisitId).startsWith("fallback_")) {
-                targetVisitId = "vis_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7);
+            try {
+                const visitDate = document.getElementById("editVisitDate").value;
+                const treatment = document.getElementById("editVisitTreatment").value.trim();
+                const givenItems = document.getElementById("editVisitGiven").value.trim();
+                const bill = Number(document.getElementById("editVisitBill").value || 0);
+                const nextDate = document.getElementById("editVisitNextDate").value;
+                const newlyAddedFiles = await collectUploadedFilesFromContainer("editVisitAttachSlots");
+                const finalFiles = [...(editingVisitContext.existingFiles || []), ...newlyAddedFiles];
+                const firstFile = finalFiles[0] || { fileName: "", fileDataUrl: "" };
+
+                let targetVisitId = editingVisitContext.visitId;
+                if (editingVisitContext.isFallback || String(targetVisitId).startsWith("fallback_")) {
+                    targetVisitId = "vis_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7);
+                }
+
+                const existingVisitRecord = visitsCache.find(v => v.id === editingVisitContext.visitId);
+                const updatedVisitObj = {
+                    ...(existingVisitRecord || {}),
+                    id: targetVisitId,
+                    patientId: pat.id,
+                    mobile: pat.mobile || pat.phone || "",
+                    allMobiles: getAllPatientPhones(pat).join(", "),
+                    visitDate,
+                    lastVisitDate: visitDate,
+                    visitIndex: existingVisitRecord?.visitIndex || editingVisitContext.visitIndex || 1,
+                    treatment,
+                    itemsGiven: givenItems,
+                    givenItems,
+                    fileName: firstFile.fileName || "",
+                    fileDataUrl: firstFile.fileDataUrl || "",
+                    attachmentsJson: JSON.stringify(finalFiles),
+                    billAmount: bill,
+                    bill,
+                    nextDate,
+                    updatedAt: new Date().toISOString()
+                };
+
+                await upsertDoc(VISITS_COLLECTION, targetVisitId, updatedVisitObj);
+
+                const vIdx = visitsCache.findIndex(v => v.id === editingVisitContext.visitId);
+                if (vIdx !== -1) {
+                    visitsCache[vIdx] = updatedVisitObj;
+                } else {
+                    visitsCache.unshift(updatedVisitObj);
+                }
+
+                const orderedVisits = getVisitsForPatient(pat);
+                const topVisit = orderedVisits[0];
+                if (topVisit && topVisit.id === targetVisitId) {
+                    const updatedPat = {
+                        ...pat,
+                        lastVisitDate: visitDate,
+                        lastTreatment: treatment,
+                        itemsGiven,
+                        givenItems,
+                        fileName: firstFile.fileName || "",
+                        fileDataUrl: firstFile.fileDataUrl || "",
+                        attachmentsJson: JSON.stringify(finalFiles),
+                        billAmount: bill,
+                        lastBill: bill,
+                        nextDate
+                    };
+                    await upsertDoc("patients", pat.id, updatedPat);
+                    Object.assign(pat, updatedPat);
+                }
+
+                cancelEditVisitEntry();
+                renderAllViews();
+                if (activeDoctorPatientId === pat.id) {
+                    openExistingPatientPanel(pat);
+                }
+                showDocBannerHtml(`Visit (${escapeHtml(visitDate)}) server par update ho gayi.`);
+            } catch (err) {
+                showDocBannerHtml(escapeHtml(err.message || "Visit update nahi ho payi, dobara koshish karein."), true);
+            } finally {
+                if (submitBtn) submitBtn.disabled = false;
             }
-
-            const existingVisitRecord = visitsCache.find(v => v.id === editingVisitContext.visitId);
-            const updatedVisitObj = {
-                ...(existingVisitRecord || {}),
-                id: targetVisitId,
-                patientId: pat.id,
-                mobile: pat.mobile || pat.phone || "",
-                allMobiles: getAllPatientPhones(pat).join(", "),
-                visitDate,
-                lastVisitDate: visitDate,
-                visitIndex: existingVisitRecord?.visitIndex || editingVisitContext.visitIndex || 1,
-                treatment,
-                itemsGiven: givenItems,
-                givenItems,
-                fileName: firstFile.fileName || "",
-                fileDataUrl: firstFile.fileDataUrl || "",
-                attachmentsJson: JSON.stringify(finalFiles),
-                billAmount: bill,
-                bill,
-                nextDate,
-                updatedAt: new Date().toISOString()
-            };
-
-            const vIdx = visitsCache.findIndex(v => v.id === editingVisitContext.visitId);
-            if (vIdx !== -1) {
-                visitsCache[vIdx] = updatedVisitObj;
-            } else {
-                visitsCache.unshift(updatedVisitObj);
-            }
-            await upsertDoc(VISITS_COLLECTION, targetVisitId, updatedVisitObj);
-
-            const orderedVisits = getVisitsForPatient(pat);
-            const topVisit = orderedVisits[0];
-            if (topVisit && topVisit.id === targetVisitId) {
-                pat.lastVisitDate = visitDate;
-                pat.lastTreatment = treatment;
-                pat.itemsGiven = givenItems;
-                pat.givenItems = givenItems;
-                pat.fileName = firstFile.fileName || "";
-                pat.fileDataUrl = firstFile.fileDataUrl || "";
-                pat.attachmentsJson = JSON.stringify(finalFiles);
-                pat.billAmount = bill;
-                pat.lastBill = bill;
-                pat.nextDate = nextDate;
-                await upsertDoc("patients", pat.id, pat);
-            }
-
-            cancelEditVisitEntry();
-            renderAllViews();
-            if (activeDoctorPatientId === pat.id) {
-                openExistingPatientPanel(pat);
-            }
-            showDocBannerHtml(`Visit (${escapeHtml(visitDate)}) successfully update ho gayi.`);
         });
 
         window.deletePatientRecord = async function(patientId, patientName = "") {
@@ -1880,47 +1945,44 @@
             const ok = confirm(`Kya aap "${patientName || "is patient"}" ka poora record delete karna chahte hain?`);
             if (!ok) return;
 
-            const pat = patientsCache.find(p => p.id === patientId);
-            const pPhoneDigits = new Set((pat ? getAllPatientPhones(pat) : []).map(normalizeMobile).filter(Boolean));
+            try {
+                const pat = patientsCache.find(p => p.id === patientId);
+                const pPhoneDigits = new Set((pat ? getAllPatientPhones(pat) : []).map(normalizeMobile).filter(Boolean));
 
-            const relatedVisits = visitsCache.filter(v => {
-                if (v.patientId === patientId) return true;
-                const vMob = normalizeMobile(v.mobile || v.phone);
-                return Boolean(vMob && pPhoneDigits.has(vMob));
-            });
-            for (const v of relatedVisits) {
-                if (v.id && !String(v.id).startsWith("fallback_")) {
-                    await deleteDoc(VISITS_COLLECTION, v.id);
+                const relatedVisits = visitsCache.filter(v => {
+                    if (v.patientId === patientId) return true;
+                    const vMob = normalizeMobile(v.mobile || v.phone);
+                    return Boolean(vMob && pPhoneDigits.has(vMob));
+                });
+                for (const v of relatedVisits) {
+                    if (v.id && !String(v.id).startsWith("fallback_")) {
+                        await deleteDoc(VISITS_COLLECTION, v.id);
+                    }
                 }
-            }
-            visitsCache = visitsCache.filter(v => !relatedVisits.some(rv => rv.id === v.id));
+                visitsCache = visitsCache.filter(v => !relatedVisits.some(rv => rv.id === v.id));
 
-            const relatedAppts = appointmentsCache.filter(a => a.patientId === patientId);
-            for (const a of relatedAppts) {
-                if (a.id) {
-                    await deleteDoc("appointments", a.id);
+                const relatedAppts = appointmentsCache.filter(a => a.patientId === patientId);
+                for (const a of relatedAppts) {
+                    if (a.id) {
+                        await deleteDoc("appointments", a.id);
+                    }
                 }
-            }
-            appointmentsCache = appointmentsCache.filter(a => a.patientId !== patientId);
+                appointmentsCache = appointmentsCache.filter(a => a.patientId !== patientId);
 
-            patientsCache = patientsCache.filter(p => p.id !== patientId);
-            await deleteDoc("patients", patientId);
+                await deleteDoc("patients", patientId);
+                patientsCache = patientsCache.filter(p => p.id !== patientId);
 
-            if (editingPatientId === patientId) {
-                cancelEditSavedPatient();
-            }
-            if (editingVisitContext && editingVisitContext.patientId === patientId) {
-                cancelEditVisitEntry();
-            }
-            if (activeDoctorPatientId === patientId) {
-                clearDoctorMobileLookup();
-            }
+                if (editingPatientId === patientId) cancelEditSavedPatient();
+                if (editingVisitContext && editingVisitContext.patientId === patientId) cancelEditVisitEntry();
+                if (activeDoctorPatientId === patientId) clearDoctorMobileLookup();
 
-            renderAllViews();
-            showDocBannerHtml(`"${escapeHtml(patientName || "Patient")}" ka record delete ho gaya.`);
+                renderAllViews();
+                showDocBannerHtml(`"${escapeHtml(patientName || "Patient")}" ka record delete ho gaya.`);
+            } catch (err) {
+                showDocBannerHtml(escapeHtml(err.message || "Patient delete nahi ho paya."), true);
+            }
         };
 
-        /* Visit Card With "Documents" Button (All Patient Docs) & "Edit" Button (No Large Inline Photos) */
         function renderDateWiseVisitBoxesHtml(patient, pVisits) {
             if (!pVisits.length) {
                 return `<p class="muted">Is patient ki koi date-wise visit entry abhi darj nahi hai.</p>`;
@@ -2107,41 +2169,48 @@
             if (idx === -1) return;
 
             const pat = patientsCache[idx];
-            pat.name = document.getElementById("editPatName").value.trim();
-            pat.mobile = document.getElementById("editPatMobile").value.trim();
+            const updatedPat = { ...pat };
+            updatedPat.name = document.getElementById("editPatName").value.trim();
+            updatedPat.mobile = document.getElementById("editPatMobile").value.trim();
             const extraList = collectExtraPhones("editExtraPhonesContainer").filter(
-                n => normalizeMobile(n) !== normalizeMobile(pat.mobile)
+                n => normalizeMobile(n) !== normalizeMobile(updatedPat.mobile)
             );
-            pat.alternatePhones = extraList.join(", ");
-            pat.allMobiles = [pat.mobile, ...extraList].filter(Boolean).join(", ");
+            updatedPat.alternatePhones = extraList.join(", ");
+            updatedPat.allMobiles = [updatedPat.mobile, ...extraList].filter(Boolean).join(", ");
             const ageVal = document.getElementById("editPatAge").value;
-            pat.age = ageVal ? Number(ageVal) : "";
-            pat.address = document.getElementById("editPatAddress").value.trim();
-            pat.problem = document.getElementById("editPatProblem").value.trim();
+            updatedPat.age = ageVal ? Number(ageVal) : "";
+            updatedPat.address = document.getElementById("editPatAddress").value.trim();
+            updatedPat.problem = document.getElementById("editPatProblem").value.trim();
             const givenVal = document.getElementById("editPatGiven").value.trim();
-            pat.itemsGiven = givenVal;
-            pat.givenItems = givenVal;
+            updatedPat.itemsGiven = givenVal;
+            updatedPat.givenItems = givenVal;
             const billVal = document.getElementById("editPatBill").value;
             if (billVal !== "") {
-                pat.billAmount = Number(billVal);
-                pat.lastBill = Number(billVal);
+                updatedPat.billAmount = Number(billVal);
+                updatedPat.lastBill = Number(billVal);
             }
-            pat.nextDate = document.getElementById("editPatNextDate").value;
+            updatedPat.nextDate = document.getElementById("editPatNextDate").value;
 
-            await upsertDoc("patients", pat.id, pat);
-            const updatedName = pat.name;
-            cancelEditSavedPatient();
-            renderAllViews();
-            if (activeDoctorPatientId === pat.id) {
-                openExistingPatientPanel(pat);
+            try {
+                await upsertDoc("patients", updatedPat.id, updatedPat);
+                patientsCache[idx] = updatedPat;
+                const updatedName = updatedPat.name;
+                cancelEditSavedPatient();
+                renderAllViews();
+                if (activeDoctorPatientId === updatedPat.id) {
+                    openExistingPatientPanel(updatedPat);
+                }
+                showDocBannerHtml(`"${escapeHtml(updatedName)}" ki saved profile server par update ho gayi.`);
+            } catch (err) {
+                showDocBannerHtml(escapeHtml(err.message || "Profile update nahi ho payi."), true);
             }
-            showDocBannerHtml(`"${escapeHtml(updatedName)}" ki saved profile update ho gayi.`);
         });
 
-        function showDocBannerHtml(html) {
+        function showDocBannerHtml(html, isError = false) {
             const b = document.getElementById("docActionBanner");
             if (!b) return;
             b.style.display = "block";
+            b.classList.toggle("is-error", Boolean(isError));
             b.innerHTML = html;
         }
 
@@ -2243,6 +2312,8 @@
 
         document.getElementById("docNewPatientForm").addEventListener("submit", async (e) => {
             e.preventDefault();
+            const saveBtn = document.getElementById("docSaveNewPatientBtn");
+            saveBtn.disabled = true;
 
             const name = document.getElementById("docNewName").value.trim();
             const mobile = document.getElementById("docNewMobile").value.trim();
@@ -2287,9 +2358,6 @@
                 createdAt: nowISO
             };
 
-            patientsCache.unshift({ id: patientDocId, ...patientData });
-            await upsertDoc("patients", patientDocId, patientData);
-
             const visitId = "vis_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7);
             const visitData = {
                 patientId: patientDocId,
@@ -2309,26 +2377,39 @@
                 nextDate,
                 createdAt: nowISO
             };
-            visitsCache.unshift({ id: visitId, ...visitData });
-            await upsertDoc(VISITS_COLLECTION, visitId, visitData);
 
-            document.getElementById("docNewPatientForm").reset();
-            document.getElementById("docNewExtraPhonesContainer").innerHTML = "";
-            resetFileAttachmentSlots("docNewAttachSlots", 1);
-            document.getElementById("docNewVisitDate").value = todayISO();
+            try {
+                await upsertDoc("patients", patientDocId, patientData);
+                await upsertDoc(VISITS_COLLECTION, visitId, visitData);
 
-            renderAllViews();
-            openExistingPatientPanel({ id: patientDocId, ...patientData });
-            showDocBannerHtml(
-                `Naya patient "${escapeHtml(name)}" save ho gaya (Numbers: ${escapeHtml(allMobilesStr)}, Bill: ₹${escapeHtml(bill)}, Next Date: ${escapeHtml(nextDate)}).` +
-                renderWhatsAppActionHtml(name, mobile, nextDate)
-            );
+                patientsCache.unshift({ id: patientDocId, ...patientData });
+                visitsCache.unshift({ id: visitId, ...visitData });
+
+                document.getElementById("docNewPatientForm").reset();
+                document.getElementById("docNewExtraPhonesContainer").innerHTML = "";
+                resetFileAttachmentSlots("docNewAttachSlots", 1);
+                document.getElementById("docNewVisitDate").value = todayISO();
+
+                renderAllViews();
+                openExistingPatientPanel({ id: patientDocId, ...patientData });
+                showDocBannerHtml(
+                    `Naya patient "${escapeHtml(name)}" server par save ho gaya (Numbers: ${escapeHtml(allMobilesStr)}, Bill: ₹${escapeHtml(bill)}, Next Date: ${escapeHtml(nextDate)}).` +
+                    renderWhatsAppActionHtml(name, mobile, nextDate)
+                );
+            } catch (err) {
+                showDocBannerHtml(escapeHtml(err.message || "Patient save nahi ho paya, dobara koshish karein."), true);
+            } finally {
+                saveBtn.disabled = false;
+            }
         });
 
         document.getElementById("docUpdateExistingForm").addEventListener("submit", async (e) => {
             e.preventDefault();
             const pat = patientsCache.find(p => p.id === activeDoctorPatientId);
             if (!pat) return;
+
+            const saveBtn = document.getElementById("docSaveVisitBtn");
+            saveBtn.disabled = true;
 
             const existingVisits = getVisitsForPatient(pat);
             const maxVisitIndex = existingVisits.reduce(
@@ -2367,36 +2448,46 @@
                 nextDate,
                 createdAt: nowISO
             };
-            visitsCache.unshift({ id: visitId, ...visitData });
-            await upsertDoc(VISITS_COLLECTION, visitId, visitData);
 
-            if (updatedAge) pat.age = Number(updatedAge);
-            if (updatedAddress) pat.address = updatedAddress;
-            pat.lastVisitDate = visitDate;
-            pat.lastTreatment = treatment;
+            const updatedPat = { ...pat };
+            if (updatedAge) updatedPat.age = Number(updatedAge);
+            if (updatedAddress) updatedPat.address = updatedAddress;
+            updatedPat.lastVisitDate = visitDate;
+            updatedPat.lastTreatment = treatment;
             if (givenItems) {
-                pat.itemsGiven = givenItems;
-                pat.givenItems = givenItems;
+                updatedPat.itemsGiven = givenItems;
+                updatedPat.givenItems = givenItems;
             }
-            if (firstFile.fileName) pat.fileName = firstFile.fileName;
-            if (firstFile.fileDataUrl) pat.fileDataUrl = firstFile.fileDataUrl;
-            pat.billAmount = bill;
-            pat.lastBill = bill;
-            pat.nextDate = nextDate;
-            await upsertDoc("patients", pat.id, pat);
+            if (firstFile.fileName) updatedPat.fileName = firstFile.fileName;
+            if (firstFile.fileDataUrl) updatedPat.fileDataUrl = firstFile.fileDataUrl;
+            updatedPat.billAmount = bill;
+            updatedPat.lastBill = bill;
+            updatedPat.nextDate = nextDate;
 
-            document.getElementById("docUpdateExistingForm").reset();
-            resetFileAttachmentSlots("docUpdAttachSlots", 1);
-            document.getElementById("docUpdVisitDate").value = todayISO();
+            try {
+                await upsertDoc(VISITS_COLLECTION, visitId, visitData);
+                await upsertDoc("patients", pat.id, updatedPat);
 
-            renderAllViews();
-            openExistingPatientPanel(pat);
-            const patName = pat.name || pat.patientName || "Patient";
-            const patMob = pat.mobile || pat.phone || "";
-            showDocBannerHtml(
-                `"${escapeHtml(patName)}" ki Visit #${nextVisitIndex} (${escapeHtml(visitDate)}) alag box mein save ho gayi.` +
-                renderWhatsAppActionHtml(patName, patMob, nextDate)
-            );
+                visitsCache.unshift({ id: visitId, ...visitData });
+                Object.assign(pat, updatedPat);
+
+                document.getElementById("docUpdateExistingForm").reset();
+                resetFileAttachmentSlots("docUpdAttachSlots", 1);
+                document.getElementById("docUpdVisitDate").value = todayISO();
+
+                renderAllViews();
+                openExistingPatientPanel(pat);
+                const patName = pat.name || pat.patientName || "Patient";
+                const patMob = pat.mobile || pat.phone || "";
+                showDocBannerHtml(
+                    `"${escapeHtml(patName)}" ki Visit #${nextVisitIndex} (${escapeHtml(visitDate)}) server par save ho gayi.` +
+                    renderWhatsAppActionHtml(patName, patMob, nextDate)
+                );
+            } catch (err) {
+                showDocBannerHtml(escapeHtml(err.message || "Visit save nahi ho payi, dobara koshish karein."), true);
+            } finally {
+                saveBtn.disabled = false;
+            }
         });
 
         window.switchMainTab = function(tab) {
@@ -2420,6 +2511,9 @@
 
         document.getElementById("addPatientForm").addEventListener("submit", async (e) => {
             e.preventDefault();
+            const saveBtn = document.getElementById("savePatientBtn");
+            const tokenBox = document.getElementById("tokenResultBox");
+            saveBtn.disabled = true;
 
             const mobileVal = document.getElementById("pMobile").value.trim();
             const extraList = collectExtraPhones("recExtraPhonesContainer").filter(
@@ -2443,10 +2537,7 @@
             };
 
             const patientDocId = "pat_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7);
-            patientsCache.unshift({ id: patientDocId, ...patientData });
-            await upsertDoc("patients", patientDocId, patientData);
-
-            const tokenNumber = nextTokenCounter++;
+            const tokenNumber = nextTokenCounter;
             const apptId = "appt_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7);
             const apptData = {
                 patientId: patientDocId,
@@ -2457,27 +2548,48 @@
                 status: "waiting",
                 createdAt: new Date().toISOString()
             };
-            appointmentsCache.push({ id: apptId, ...apptData });
-            await upsertDoc("appointments", apptId, apptData);
 
-            const tokenBox = document.getElementById("tokenResultBox");
-            tokenBox.style.display = "block";
-            tokenBox.innerHTML =
-                `Patient save hua! Token Number: #${tokenNumber}` +
-                renderWhatsAppActionHtml(patientData.name, patientData.mobile, "");
+            try {
+                await upsertDoc("patients", patientDocId, patientData);
+                await upsertDoc("appointments", apptId, apptData);
 
-            document.getElementById("addPatientForm").reset();
-            document.getElementById("recExtraPhonesContainer").innerHTML = "";
-            renderAllViews();
+                nextTokenCounter++;
+                patientsCache.unshift({ id: patientDocId, ...patientData });
+                appointmentsCache.push({ id: apptId, ...apptData });
+
+                tokenBox.style.display = "block";
+                tokenBox.classList.remove("is-error");
+                tokenBox.innerHTML =
+                    `Patient save hua! Token Number: #${tokenNumber}` +
+                    renderWhatsAppActionHtml(patientData.name, patientData.mobile, "");
+
+                document.getElementById("addPatientForm").reset();
+                document.getElementById("recExtraPhonesContainer").innerHTML = "";
+                renderAllViews();
+            } catch (err) {
+                tokenBox.style.display = "block";
+                tokenBox.classList.add("is-error");
+                tokenBox.textContent = err.message || "Patient save nahi ho paya, dobara koshish karein.";
+            } finally {
+                saveBtn.disabled = false;
+            }
         });
 
         window.markPatientSeen = async function(apptId) {
             const idx = appointmentsCache.findIndex(a => a.id === apptId);
             if (idx === -1) return;
-            appointmentsCache[idx].status = "seen";
-            appointmentsCache[idx].seenAt = new Date().toISOString();
-            await upsertDoc("appointments", apptId, appointmentsCache[idx]);
-            renderAllViews();
+            const updated = {
+                ...appointmentsCache[idx],
+                status: "seen",
+                seenAt: new Date().toISOString()
+            };
+            try {
+                await upsertDoc("appointments", apptId, updated);
+                appointmentsCache[idx] = updated;
+                renderAllViews();
+            } catch (err) {
+                showDocBannerHtml(escapeHtml(err.message || "Status update nahi ho paya."), true);
+            }
         };
 
         window.searchPatientByMobile = function() {
